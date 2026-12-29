@@ -33,12 +33,23 @@ import time
 import urllib.error
 import urllib.request
 
-from config import CORE_API_HOST, CORE_API_PORT, CORE_HEARTBEAT_INTERVAL_SEC, CORE_LOG_FILE, CORE_PID_FILE
+from config import (
+    CORE_API_BASE_URL,
+    CORE_API_HOST,
+    CORE_API_PORT,
+    CORE_API_POLL_INTERVAL_SEC,
+    CORE_API_STARTUP_TIMEOUT_SEC,
+    CORE_HEARTBEAT_INTERVAL_SEC,
+    CORE_LOG_FILE,
+    CORE_PID_FILE,
+    RESOURCE_LOG_INTERVAL_SEC,
+)
 from db import init_db
 from env_validation import validate_environment
 from logging_setup import get_logger
 from operation_dispatcher import OperationDispatchError, dispatch_operation
 from operation_store import create_operation, finish_operation
+from resource_monitor import ProcessResourceMonitor
 from scheduler import list_due_tasks
 
 # 起動方法（タスクスケジューラ／手動ダブルクリック等）によらず、常に
@@ -164,25 +175,23 @@ def _register_signal_handlers() -> None:
 # ------------------------------------------------------------------
 # ローカルAPI（UIとの連携。Step 3）
 # ------------------------------------------------------------------
-def _start_api_server(api_error: list[BaseException]) -> None:
-    """uvicornを別スレッドで起動する。
-
-    【スレッドで動かしている理由・既知の制限】
-    run_forever()側の「シグナルで安全に止める」既存の仕組み（Step 1）を
-    崩したくなかったため、メインスレッドはそのままハートビートループに残し、
-    APIサーバーだけデーモンスレッドとして同居させる、最小変更の構成にした。
-    そのぶん、プロセス終了時にuvicorn側は正常なシャットダウン処理
-    （in-flightリクエストの処理完了待ち等）を経ずに終了する。ローカル専用の
-    軽いGETエンドポイントしかない現時点では実害はないが、Step 4以降で
-    「実行中の自律タスクの状態をAPI経由でやり取りする」ような重い処理が
-    増えてきたら、asyncio主体の構成に組み直すことを検討する。
-    """
+def _start_api_server(api_servers: list, api_error: list[BaseException]) -> None:
+    """Run Uvicorn in a managed thread so Core can request graceful shutdown."""
     try:
         import uvicorn
         from core_api import app as api_app
 
-        logger.info("Core APIを起動します: http://%s:%d", CORE_API_HOST, CORE_API_PORT)
-        uvicorn.run(api_app, host=CORE_API_HOST, port=CORE_API_PORT, log_level="warning")
+        logger.info("Core APIを起動します: %s", CORE_API_BASE_URL)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                api_app,
+                host=CORE_API_HOST,
+                port=CORE_API_PORT,
+                log_level="warning",
+            )
+        )
+        api_servers.append(server)
+        server.run()
     except BaseException as error:
         api_error.append(error)
         logger.exception("Core APIの起動に失敗しました。")
@@ -190,11 +199,11 @@ def _start_api_server(api_error: list[BaseException]) -> None:
 
 def _wait_for_api_server(api_thread: threading.Thread, api_error: list[BaseException]) -> None:
     """APIのhealthエンドポイントが応答するまで待ち、起動失敗を呼び出し元へ返す。"""
-    health_url = f"http://{CORE_API_HOST}:{CORE_API_PORT}/health"
+    health_url = f"{CORE_API_BASE_URL}/health"
     # Importing the API module can initialize ChromaDB and other dependencies.
     # A fixed 10-second deadline caused Task Scheduler starts to terminate the
     # otherwise healthy Core before uvicorn had finished binding its socket.
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + CORE_API_STARTUP_TIMEOUT_SEC
     while time.monotonic() < deadline:
         if api_error:
             raise RuntimeError("Core APIの起動に失敗しました。") from api_error[0]
@@ -206,9 +215,11 @@ def _wait_for_api_server(api_thread: threading.Thread, api_error: list[BaseExcep
                     logger.info("Core APIの起動を確認しました。")
                     return
         except (urllib.error.URLError, TimeoutError, OSError):
-            time.sleep(0.2)
+            time.sleep(CORE_API_POLL_INTERVAL_SEC)
 
-    raise TimeoutError("Core APIが60秒以内に起動しませんでした。")
+    raise TimeoutError(
+        f"Core APIが{CORE_API_STARTUP_TIMEOUT_SEC:g}秒以内に起動しませんでした。"
+    )
 
 
 # ------------------------------------------------------------------
@@ -227,17 +238,25 @@ def run_forever() -> None:
 
     try:
         api_error: list[BaseException] = []
-        api_thread = threading.Thread(target=_start_api_server, args=(api_error,), daemon=True)
+        api_server = []
+        api_thread = threading.Thread(
+            target=_start_api_server,
+            args=(api_server, api_error),
+            daemon=True,
+        )
         api_thread.start()
         _wait_for_api_server(api_thread, api_error)
 
         tick = 0
+        resource_monitor = ProcessResourceMonitor(RESOURCE_LOG_INTERVAL_SEC)
         while not _shutdown_event.is_set():
             tick += 1
+            resource_monitor.log_if_due(logger)
             due_tasks = list_due_tasks()
             logger.info("生存確認（heartbeat #%d）。期限到来タスク: %d件", tick, len(due_tasks))
             for task in due_tasks:
                 operation_id = create_operation(task["operation"], task["request"], "running")
+                task_started_at = time.monotonic()
                 try:
                     result = dispatch_operation(task["operation"], task["request"])
                 except OperationDispatchError as error:
@@ -248,6 +267,13 @@ def run_forever() -> None:
                         task["operation"],
                         error,
                     )
+                except Exception as error:
+                    finish_operation(operation_id, "failed", error=str(error))
+                    logger.exception(
+                        "自律タスク実行中に予期しないエラーが発生しました（task_id=%s, operation=%s）",
+                        task["task_id"],
+                        task["operation"],
+                    )
                 else:
                     finish_operation(operation_id, "succeeded", result)
                     logger.info(
@@ -256,11 +282,22 @@ def run_forever() -> None:
                         task["operation"],
                         operation_id,
                     )
+                finally:
+                    logger.info(
+                        "自律タスク処理時間: task_id=%s duration_ms=%.1f",
+                        task["task_id"],
+                        (time.monotonic() - task_started_at) * 1000,
+                    )
 
             # イベント待機により、通常は指定間隔で起床し、シャットダウン要求時は即時に抜ける。
             _shutdown_event.wait(timeout=CORE_HEARTBEAT_INTERVAL_SEC)
     finally:
         logger.info("Jarvis Core を終了します。")
+        if "api_server" in locals() and api_server:
+            api_server[0].should_exit = True
+            api_thread.join(timeout=10)
+            if api_thread.is_alive():
+                logger.error("Core APIが10秒以内に正常終了しませんでした。")
         _release_single_instance_lock()
 
 

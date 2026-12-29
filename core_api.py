@@ -13,11 +13,14 @@ Jarvis Core が公開するローカルAPI。UI（Streamlit）はここを叩い
 """
 
 import time
+import hmac
 
 import chromadb
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-from config import CHAT_COLLECTION_NAME, CHROMA_DB_PATH
+from api_auth import get_core_api_token
+from config import CHAT_COLLECTION_NAME, CHROMA_DB_PATH, CORE_LOG_FILE
 from db import get_connection
 from logging_setup import get_logger
 from memory_store import reset_chat_memory
@@ -45,11 +48,25 @@ from pc_tools import (
 )
 from tools import reset_memos
 
-logger = get_logger(__name__)
+logger = get_logger(__name__, log_file=CORE_LOG_FILE)
 
 app = FastAPI(title="Jarvis Core API")
 
 _start_time = time.time()
+
+
+@app.middleware("http")
+async def require_local_api_token(request: Request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+    supplied_token = request.headers.get("X-Jarvis-Token", "")
+    expected_token = get_core_api_token()
+    if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "有効なCore APIトークンが必要です。"},
+        )
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -222,8 +239,11 @@ def stop_scheduled_task(task_id: str) -> dict:
 
 @app.post("/tasks/{task_id}/resume")
 def resume_scheduled_task(task_id: str) -> dict:
-    if not set_task_enabled(task_id, True):
-        raise HTTPException(status_code=404, detail="タスクが見つかりません。")
+    try:
+        if not set_task_enabled(task_id, True):
+            raise HTTPException(status_code=404, detail="タスクが見つかりません。")
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return {"task_id": task_id, "status": "resumed"}
 
 

@@ -10,7 +10,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from typing import Optional
 
-from config import LOG_FILE
+from config import LOG_BACKUP_COUNT, LOG_FILE, LOG_MAX_BYTES
 
 
 def get_logger(name: str = "pdf_ai_chat", log_file: Optional[str] = None) -> logging.Logger:
@@ -40,7 +40,12 @@ def get_logger(name: str = "pdf_ai_chat", log_file: Optional[str] = None) -> log
         )
 
         # ファイル出力（1MBごとにローテーション、直近3世代まで保持）
-        file_handler = RotatingFileHandler(log_file or LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler = RotatingFileHandler(
+            log_file or LOG_FILE,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
 

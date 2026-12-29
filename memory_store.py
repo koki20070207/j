@@ -9,6 +9,7 @@
 """
 
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import chromadb
@@ -18,6 +19,7 @@ from config import (
     CHAT_HISTORY_MAX_MESSAGES,
     CHAT_HISTORY_MAX_TOKENS,
     MEMORY_CONTEXT_MAX_CHARS,
+    MEMORY_MAX_CONVERSATIONS,
     MEMORY_SEARCH_N_RESULTS,
 )
 from db import get_connection
@@ -60,28 +62,69 @@ def load_chat_sessions() -> Dict[str, Any]:
 
 
 def save_chat_sessions(sessions: Dict[str, Any]) -> bool:
-    """渡された辞書の内容で、chat_sessions/chat_messagesテーブルを丸ごと置き換える。
-
-    1トランザクション内でDELETE→INSERTするため、途中でエラーが起きても
-    中途半端な状態でファイルが壊れる（旧JSON方式で起きうった問題）ことはない。
-    """
+    """渡されたセッションだけを保存し、他プロセスの別セッションを保持する。"""
     try:
         with get_connection() as conn:
-            conn.execute("DELETE FROM chat_sessions")  # ON DELETE CASCADEでchat_messagesも消える
+            conn.execute("BEGIN IMMEDIATE")
+            changes = []
             for session_id, data in sessions.items():
-                conn.execute(
-                    "INSERT INTO chat_sessions (session_id, title) VALUES (?, ?)",
-                    (session_id, data.get("title", "")),
-                )
-                for seq, msg in enumerate(data.get("messages", [])):
-                    conn.execute(
-                        "INSERT INTO chat_messages (session_id, seq, role, content) VALUES (?, ?, ?, ?)",
-                        (session_id, seq, msg.get("role", ""), msg.get("content", "")),
+                if not isinstance(session_id, str) or not session_id or not isinstance(data, dict):
+                    raise ValueError("セッションIDとデータの形式が不正です。")
+                title = data.get("title", "")
+                if not isinstance(title, str):
+                    raise ValueError("セッションタイトルは文字列である必要があります。")
+                messages = data.get("messages", [])
+                if not isinstance(messages, list):
+                    raise ValueError("セッションメッセージはリストである必要があります。")
+                existing_messages = conn.execute(
+                    "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY seq",
+                    (session_id,),
+                ).fetchall()
+                existing = [(row["role"], row["content"]) for row in existing_messages]
+                normalized = []
+                for message in messages:
+                    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+                        raise ValueError("セッションメッセージの形式が不正です。")
+                    role = message.get("role", "")
+                    if role not in {"user", "assistant"}:
+                        raise ValueError("セッションメッセージのroleが不正です。")
+                    normalized.append((role, message["content"]))
+
+                if existing and normalized[:len(existing)] != existing:
+                    logger.error(
+                        "古いチャット履歴による上書きを防止しました（session_id=%s）。",
+                        session_id,
                     )
+                    return False
+                changes.append((session_id, title, existing, normalized))
+
+            for session_id, title, existing, normalized in changes:
+                conn.execute(
+                    "INSERT INTO chat_sessions (session_id, title) VALUES (?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+                    (session_id, title),
+                )
+                conn.executemany(
+                    "INSERT INTO chat_messages (session_id, seq, role, content) VALUES (?, ?, ?, ?)",
+                    [
+                        (session_id, seq, role, content)
+                        for seq, (role, content) in enumerate(normalized[len(existing):], start=len(existing))
+                    ],
+                )
         return True
     except Exception as e:
         logger.warning("チャットスレッドの保存に失敗しました: %s", e)
         return False
+
+
+def delete_chat_session(session_id: str) -> bool:
+    """Delete one chat thread without touching other sessions."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM chat_sessions WHERE session_id = ?",
+            (session_id,),
+        )
+    return cursor.rowcount == 1
 
 
 # ------------------------------------------------------------------
@@ -129,8 +172,10 @@ def register_chat_memory(
     model: SentenceTransformer,
     chat_collection: chromadb.Collection,
     auto_tag: str,
-) -> None:
-    """会話履歴を保存する。
+    *,
+    user_requested: bool = False,
+) -> bool:
+    """ユーザーが明示的に保存を依頼した会話だけを長期記憶へ登録する。
 
     - 文字数上限で切って、1件が肥大化しすぎないようにする
     - 完全に同一内容（同じ質問文）がすでにある場合は保存しない（ノイズの重複を防ぐ）
@@ -143,33 +188,96 @@ def register_chat_memory(
     （search_memory_context = embed_queryしたベクトルで検索）の精度が本来より落ちてしまう。
     再計算のコストよりも検索精度を優先し、常にここでembed_passageし直す。
     """
+    if not user_requested:
+        logger.info("明示的な保存依頼がないため、会話の長期記憶保存をスキップしました。")
+        return False
+
     conversation_context = f"ユーザー: {prompt}\nAI: {answer}"[:MEMORY_CONTEXT_MAX_CHARS]
 
     try:
         existing = chat_collection.get(where={"parent_text": conversation_context}, limit=1)
     except Exception:
-        existing = None
+        logger.exception("長期記憶の重複確認に失敗しました。保存を中止します。")
+        raise
     if existing and existing.get("ids"):
         logger.info("同一内容の記憶がすでに存在するため、保存をスキップしました。")
-        return
+        return False
 
-    q_embedding = embed_passage(model, prompt)
+    timestamp = datetime.now(timezone.utc).isoformat()
     q_id = f"chat_q_{int(time.time_ns())}"
+    a_id = f"chat_a_{q_id.removeprefix('chat_q_')}"
     chat_collection.upsert(
-        embeddings=[q_embedding],
-        documents=[prompt],
-        metadatas=[{"parent_text": conversation_context, "type": "question", "tag": auto_tag}],
-        ids=[q_id],
+        embeddings=[embed_passage(model, prompt), embed_passage(model, answer)],
+        documents=[prompt, answer],
+        metadatas=[
+            {"parent_text": conversation_context, "type": "question", "tag": auto_tag, "created_at": timestamp},
+            {"parent_text": conversation_context, "type": "answer", "tag": auto_tag, "created_at": timestamp},
+        ],
+        ids=[q_id, a_id],
     )
+    prune_chat_memory(chat_collection, MEMORY_MAX_CONVERSATIONS)
+    return True
 
-    a_embedding = embed_passage(model, answer)
-    a_id = f"chat_a_{int(time.time_ns())}"
-    chat_collection.upsert(
-        embeddings=[a_embedding],
-        documents=[answer],
-        metadatas=[{"parent_text": conversation_context, "type": "answer", "tag": auto_tag}],
-        ids=[a_id],
+
+def prune_chat_memory(
+    collection: chromadb.Collection,
+    max_conversations: int = MEMORY_MAX_CONVERSATIONS,
+    *,
+    page_size: int = 1000,
+) -> int:
+    """Keep only the newest explicitly saved conversation memories."""
+    if max_conversations < 1 or page_size < 1:
+        raise ValueError("memory limits must be positive")
+
+    conversation_dates: Dict[str, float] = {}
+    offset = 0
+    while True:
+        page = collection.get(
+            limit=page_size,
+            offset=offset,
+            include=["metadatas"],
+        )
+        ids = page.get("ids") or []
+        metadata_items = page.get("metadatas") or []
+        if not ids:
+            break
+        for memory_id, metadata in zip(ids, metadata_items):
+            if not metadata:
+                continue
+            parent_text = metadata.get("parent_text")
+            if not parent_text:
+                continue
+            created_at = metadata.get("created_at")
+            try:
+                date_key = datetime.fromisoformat(created_at).timestamp() if created_at else None
+            except (TypeError, ValueError):
+                date_key = None
+            if date_key is None:
+                suffix = memory_id.rsplit("_", 1)[-1]
+                date_key = int(suffix) / 1_000_000_000 if suffix.isdigit() else 0.0
+            if parent_text not in conversation_dates or date_key > conversation_dates[parent_text]:
+                conversation_dates[parent_text] = date_key
+        offset += len(ids)
+
+    if len(conversation_dates) <= max_conversations:
+        return 0
+    keep = {
+        parent_text
+        for parent_text, _ in sorted(
+            conversation_dates.items(),
+            key=lambda item: item[1],
+            reverse=True,
+        )[:max_conversations]
+    }
+    remove = [parent_text for parent_text in conversation_dates if parent_text not in keep]
+    for start in range(0, len(remove), 100):
+        collection.delete(where={"parent_text": {"$in": remove[start:start + 100]}})
+    logger.info(
+        "長期記憶の保持上限を適用しました: removed=%d conversations, retained=%d",
+        len(remove),
+        len(keep),
     )
+    return len(remove)
 
 
 def delete_memory(collection: chromadb.Collection, parent_text: str) -> None:

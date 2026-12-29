@@ -14,10 +14,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from config import ALLOWED_BROWSER_SITES, CORE_API_TIMEOUT_SEC
+from config import ALLOWED_BROWSER_SITES, CORE_API_TIMEOUT_SEC, CORE_LOG_FILE
 from logging_setup import get_logger
 
-logger = get_logger(__name__)
+logger = get_logger(__name__, log_file=CORE_LOG_FILE)
 
 MAX_RESULTS = 100
 MAX_DEPTH = 6

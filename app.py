@@ -31,13 +31,13 @@ from config import (
     ANSWER_PROMPT_VERSION,
     CHROMA_DB_PATH,
     CHROMA_DISTANCE_METRIC,
-    CORE_API_HOST,
-    CORE_API_PORT,
+    CORE_API_BASE_URL,
     CORE_API_TIMEOUT_SEC,
     DEFAULT_THRESHOLD_LABEL,
     EMBEDDING_MODEL_NAME,
     PDF_CHILD_COLLECTION_NAME,
     PDF_PARENT_COLLECTION_NAME,
+    RESOURCE_LOG_INTERVAL_SEC,
     THRESHOLD_OPTIONS,
 )
 from db import init_db
@@ -48,14 +48,15 @@ from llm_client import generate_answer_with_tag, is_time_only_query, load_prompt
 from logging_setup import get_logger
 from memory_store import (
     build_history_text,
+    delete_chat_session,
     delete_memory,
     get_grouped_memories,
     load_chat_sessions,
-    register_chat_memory,
     reset_chat_memory,
     save_chat_sessions,
     search_memory_context,
 )
+from resource_monitor import ProcessResourceMonitor, get_directory_size_bytes
 from tools import get_current_datetime
 from tools import delete_memo, reset_memos
 from rag_engine import (
@@ -66,9 +67,14 @@ from rag_engine import (
     register_pdf,
     search_pdf_context,
 )
-from web_search import search_web_ddg
+from web_search import (
+    SEARCH_SITE_OPTIONS,
+    format_search_context,
+    search_web_ddg_result,
+)
 
 logger = get_logger(__name__)
+_resource_monitor = ProcessResourceMonitor(RESOURCE_LOG_INTERVAL_SEC)
 
 
 # ------------------------------------------------------------------
@@ -120,7 +126,9 @@ def _save_current_thread() -> None:
         "title": title,
         "messages": clean_messages,
     }
-    save_chat_sessions(st.session_state.sessions)
+    save_chat_sessions({
+        st.session_state.current_session_id: st.session_state.sessions[st.session_state.current_session_id]
+    })
 
 
 # ------------------------------------------------------------------
@@ -135,7 +143,7 @@ def check_core_status() -> dict | None:
     タイムアウトを短く（config.CORE_API_TIMEOUT_SEC）していることで、
     Core未起動時にUIの表示が遅くなるのを防いでいる。
     """
-    url = f"http://{CORE_API_HOST}:{CORE_API_PORT}/health"
+    url = f"{CORE_API_BASE_URL}/health"
     try:
         with urllib.request.urlopen(url, timeout=CORE_API_TIMEOUT_SEC) as res:
             return json.loads(res.read().decode("utf-8"))
@@ -168,7 +176,7 @@ def render_thread_sidebar() -> None:
         with col_delete:
             if st.button("🗑️", key=f"del_{s_id}", help="このスレッドを削除"):
                 del st.session_state.sessions[s_id]
-                save_chat_sessions(st.session_state.sessions)
+                delete_chat_session(s_id)
                 if is_current:
                     st.session_state.current_session_id = _new_session_id()
                     st.session_state.messages = []
@@ -209,6 +217,16 @@ def render_settings(model, child_collection, parent_collection):
     """Web検索トグル・資料追加・検索設定のUIを描画し、設定値を返す"""
     st.subheader("🌐 Web検索機能")
     use_web_search = st.toggle("Web検索を有効にする", value=False)
+    selected_site_labels = st.multiselect(
+        "検索対象サイト（未選択の場合はWeb全体）",
+        options=list(SEARCH_SITE_OPTIONS),
+        help="Xや掲示板は、検索エンジンに登録された公開ページだけが対象です。",
+    )
+    search_sites = tuple(
+        site
+        for label in selected_site_labels
+        for site in SEARCH_SITE_OPTIONS[label]
+    )
 
     st.header("📁 資料追加")
     uploaded_file = st.file_uploader("PDFを選択", type=["pdf"])
@@ -250,13 +268,19 @@ def render_settings(model, child_collection, parent_collection):
         options=["左", "非表示", "右"],
         default="非表示",
     )
-    return use_web_search, threshold, (preview_pos or "非表示"), search_scope_hashes
+    return use_web_search, threshold, (preview_pos or "非表示"), search_scope_hashes, search_sites
 
 
 # ------------------------------------------------------------------
 # UI: サイドバー — 記憶の管理
 # ------------------------------------------------------------------
 def render_memory_manager(chat_collection, model) -> None:
+    st.info(
+        "新しい会話は自動で長期記憶に保存されません。"
+        "記憶させたい内容は「覚えておいて」「メモして」と明示してください。"
+        "長期記憶は設定された保持上限まで新しいものを残し、古い記憶から整理します。"
+        "すでに保存されている長期記憶は、この画面から確認・削除できます。"
+    )
     st.warning(
         "長期記憶をリセットすると、過去の会話から保存された記憶がすべて削除されます。"
         "チャット履歴やPDFデータは削除されません。"
@@ -501,7 +525,7 @@ def _typewriter_markdown(placeholder, text: str, target_duration: float = 1.2) -
 # ------------------------------------------------------------------
 # 回答生成パイプライン
 # ------------------------------------------------------------------
-def _build_cache_key(prompt: str, use_web_search: bool, search_scope_hashes) -> str:
+def _build_cache_key(prompt: str, use_web_search: bool, search_scope_hashes, search_sites=()) -> str:
     """回答キャッシュのキーを作る。
 
     full_prompt（履歴・長期記憶・Web検索結果まで含む最終プロンプト全文）を
@@ -515,11 +539,12 @@ def _build_cache_key(prompt: str, use_web_search: bool, search_scope_hashes) -> 
         "q": prompt.strip(),
         "web": bool(use_web_search),
         "scope": sorted(search_scope_hashes) if search_scope_hashes else None,
+        "sites": sorted(search_sites) if search_sites else None,
     }
     return json.dumps(key_obj, ensure_ascii=False, sort_keys=True)
 
 
-def generate_rag_response(prompt, chat_history, model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes):
+def generate_rag_response(prompt, chat_history, model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes, search_sites=()):
     # 時刻だけを尋ねる質問は検索・LLM・メモ保存を通さず、決定的に処理する。
     # これにより、検索結果や会話履歴に含まれる買い物メモなどが
     # add_memo の判断へ影響する経路自体をなくす。
@@ -535,6 +560,7 @@ def generate_rag_response(prompt, chat_history, model, child_collection, parent_
             False,
             False,
             ["get_current_datetime"],
+            None,
         )
 
     query_vector = embed_query(model, prompt)
@@ -553,13 +579,13 @@ def generate_rag_response(prompt, chat_history, model, child_collection, parent_
     # トグルOFFでも自動フォールバックで検索することがあるため、UI側で
     # 「検索した事実」を必ず表示できるように分離して返す。
     did_search_web = use_web_search or (not hit_pages)
+    web_search_error = None
 
     if did_search_web:
-        try:
-            web_context = search_web_ddg(prompt)
-        except Exception as e:
-            logger.error(f"Web検索エラー: {e}")
-            web_context = "※Web検索処理でエラーが発生したため、内部知識ベースのみで回答します。"
+        search_result = search_web_ddg_result(prompt, sites=search_sites)
+        web_context = format_search_context(search_result)
+        if search_result.status == "error":
+            web_search_error = search_result.error
     else:
         web_context = "なし"
 
@@ -571,20 +597,21 @@ def generate_rag_response(prompt, chat_history, model, child_collection, parent_
         web_context=web_context,
         question=prompt,
     )
-    cache_key = _build_cache_key(prompt, use_web_search, search_scope_hashes)
+    cache_key = _build_cache_key(prompt, use_web_search, search_scope_hashes, search_sites)
     answer, auto_tag, was_cached, tools_used = generate_answer_with_tag(
         full_prompt,
         cache_key=cache_key,
+        use_cache=not did_search_web,
         user_query=prompt,
     )
 
     return (
         answer, hit_pages, pdf_context, memory_context, mem_score, web_context,
-        auto_tag, was_cached, did_search_web, tools_used,
+        auto_tag, was_cached, did_search_web, tools_used, web_search_error,
     )
 
 
-def handle_chat_input(prompt, model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes):
+def handle_chat_input(prompt, model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes, search_sites=()):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
@@ -606,9 +633,11 @@ def handle_chat_input(prompt, model, child_collection, parent_collection, chat_c
             (
                 answer, hit_pages, pdf_context, mem_context, mem_score,
                 web_context, auto_tag, was_cached, did_search_web, tools_used,
+                web_search_error,
             ) = generate_rag_response(
                 prompt, history_for_ai, model, child_collection, parent_collection,
                 chat_collection, threshold, use_web_search, search_scope_hashes,
+                search_sites,
             )
 
             # did_search_web は「トグルON」と「PDFにヒットなしでの自動フォールバック」の
@@ -617,6 +646,8 @@ def handle_chat_input(prompt, model, child_collection, parent_collection, chat_c
             if did_search_web:
                 reason = "" if use_web_search else "（PDFに該当情報が見つからなかったため自動実行）"
                 st.write(f"🌐 Webも検索しました{reason}")
+            if web_search_error:
+                st.warning(f"Web検索に失敗しました。検索結果なしとは異なります: {web_search_error}")
 
             status.update(label="完了", state="complete", expanded=False)
 
@@ -635,17 +666,11 @@ def handle_chat_input(prompt, model, child_collection, parent_collection, chat_c
 
     _save_current_thread()
 
-    # ツールを使った回答（例: 現在時刻）は状態依存の一時的な内容であることが多く、
-    # 長期記憶に残すと後の類似質問で古い・的外れな内容が誤って再利用される
-    # （実機で「現在時刻」の回答が記憶され、後の類似質問で誤って呼び出され
-    # 同じ誤答を繰り返す事例が発生したための対策）。
-    if tools_used:
-        logger.info("ツール使用（%s）のため、長期記憶への保存をスキップします。", tools_used)
-    else:
-        register_chat_memory(prompt, answer, model, chat_collection, auto_tag=auto_tag)
+    if not tools_used:
+        logger.info("会話を自動では長期記憶に保存しません。明示的なメモ要求を使用してください。")
 
 
-def render_chat(model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes, chat_container) -> None:
+def render_chat(model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes, search_sites, chat_container) -> None:
     with chat_container:
         for message in st.session_state.messages:
             with st.chat_message(message["role"]):
@@ -653,7 +678,10 @@ def render_chat(model, child_collection, parent_collection, chat_collection, thr
                 render_reference_images(message.get("images"))
 
         if prompt := st.chat_input("質問を入力してください", key="user_chat_input"):
-            handle_chat_input(prompt, model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes)
+            handle_chat_input(
+                prompt, model, child_collection, parent_collection, chat_collection,
+                threshold, use_web_search, search_scope_hashes, search_sites,
+            )
 
 
 def main() -> None:
@@ -661,6 +689,18 @@ def main() -> None:
     st.title("PDF AIチャット")
 
     model, child_collection, parent_collection, chat_collection = init_system()
+    if _resource_monitor.log_if_due(logger):
+        try:
+            logger.info(
+                "ChromaDB: path=%s size_mb=%.1f records chat_memory=%d pdf_children=%d pdf_parents=%d",
+                CHROMA_DB_PATH,
+                get_directory_size_bytes(CHROMA_DB_PATH) / (1024 * 1024),
+                chat_collection.count(),
+                child_collection.count(),
+                parent_collection.count(),
+            )
+        except Exception:
+            logger.exception("ChromaDBのレコード数を取得できませんでした。")
     _init_session_state()
 
     with st.sidebar:
@@ -672,7 +712,7 @@ def main() -> None:
             st.warning("🔴 Jarvis Core 停止中（自律タスク・PC操作等は利用できません）", icon="⚠️")
         render_thread_sidebar()
         st.divider()
-        use_web_search, threshold, preview_pos, search_scope_hashes = render_settings(model, child_collection, parent_collection)
+        use_web_search, threshold, preview_pos, search_scope_hashes, search_sites = render_settings(model, child_collection, parent_collection)
         st.divider()
         st.subheader("📝 記憶の管理")
         render_memo_manager()
@@ -680,7 +720,10 @@ def main() -> None:
         render_memory_manager(chat_collection, model)
 
     chat_container = render_pdf_preview(preview_pos)
-    render_chat(model, child_collection, parent_collection, chat_collection, threshold, use_web_search, search_scope_hashes, chat_container)
+    render_chat(
+        model, child_collection, parent_collection, chat_collection, threshold,
+        use_web_search, search_scope_hashes, search_sites, chat_container,
+    )
 
 
 if __name__ == "__main__":

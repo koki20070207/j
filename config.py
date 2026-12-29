@@ -5,8 +5,8 @@
 設定値を1箇所に集約している。値を調整したいときはこのファイルだけ見ればよい。
 """
 
-import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 from path_utils import (
      get_chroma_db_path,
@@ -17,6 +17,10 @@ from path_utils import (
      get_pdf_dir,
      get_prompts_dir,
 )
+from settings import load_settings
+
+load_dotenv()
+SETTINGS = load_settings()
 
 # ------------------------------------------------------------------
 # パス関連（path_utils.py 経由で解決）
@@ -35,8 +39,8 @@ PROMPTS_DIR = str(get_prompts_dir())
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-small"
 # 2026年8月時点ではGemini 3系（例: gemini-3.5-flash）も利用可能。
 # 関数呼び出しの精度を上げたい場合は切り替えを検討してください（要動作確認）。
-GEMINI_MODEL_NAME = "gemini-2.5-flash"
-ANSWER_PROMPT_VERSION = "2026-09-06-tool-policy-v3"
+GEMINI_MODEL_NAME = SETTINGS.gemini_model_name
+ANSWER_PROMPT_VERSION = "2026-12-30-source-trust-v4"
 
 # multilingual-e5 系モデルは "query: " / "passage: " のプレフィックスを付けて
 # 埋め込みを取ることが公式に推奨されている。付けないと検索精度が本来より落ちる。
@@ -113,15 +117,26 @@ MEMORY_CONTEXT_MAX_CHARS = 800  # 1件あたりの保存文字数の上限（ノ
 # ------------------------------------------------------------------
 # Jarvis Core（常駐プロセス）
 # ------------------------------------------------------------------
-CORE_HEARTBEAT_INTERVAL_SEC = 60      # 生存確認ログの間隔（Step 4でスケジューラのtickに置き換え予定）
+CORE_HEARTBEAT_INTERVAL_SEC = SETTINGS.core_heartbeat_interval_sec
+RESOURCE_LOG_INTERVAL_SEC = SETTINGS.resource_log_interval_sec
 CORE_TASK_NAME = "JarvisCore"         # Windowsタスクスケジューラ上のタスク名
+
+# Rolling log retention shared by the UI and Core processes.
+LOG_MAX_BYTES = SETTINGS.log_max_bytes
+LOG_BACKUP_COUNT = SETTINGS.log_backup_count
+MEMORY_MAX_CONVERSATIONS = SETTINGS.memory_max_conversations
+ANSWER_CACHE_TTL_SEC = SETTINGS.answer_cache_ttl_sec
 
 # ------------------------------------------------------------------
 # Jarvis Core ⇔ UI 間のローカルAPI
 # ------------------------------------------------------------------
-CORE_API_HOST = "127.0.0.1"   # ローカル専用。外部からの接続は受け付けない
-CORE_API_PORT = 8765
-CORE_API_TIMEOUT_SEC = 1.0    # UI側がCoreの生死確認をする際のタイムアウト（体感速度を優先し短めに）
+CORE_API_HOST = SETTINGS.core_api_host
+CORE_API_PORT = SETTINGS.core_api_port
+CORE_API_BASE_URL = SETTINGS.core_api_base_url
+CORE_API_TIMEOUT_SEC = SETTINGS.core_api_timeout_sec
+CORE_API_STARTUP_TIMEOUT_SEC = SETTINGS.core_api_startup_timeout_sec
+CORE_API_POLL_INTERVAL_SEC = SETTINGS.core_api_poll_interval_sec
+CORE_API_TOKEN_FILE = str(Path(__file__).resolve().parent / ".jarvis_core_api_token")
 
 # ブラウザ操作はサイト単位の許可リストで制限する。値は許可するパスの接頭辞。
 ALLOWED_BROWSER_SITES = {

@@ -36,6 +36,7 @@ from google.genai import types
 from pydantic import BaseModel, ValidationError
 
 from config import (
+    ANSWER_CACHE_TTL_SEC,
     GEMINI_MODEL_NAME,
     PROMPTS_DIR,
     RETRY_BASE_DELAY_SEC,
@@ -234,10 +235,16 @@ def get_cached_answer(cache_key: str) -> Optional[Tuple[str, str]]:
      
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT answer, tag FROM answer_cache WHERE cache_key = ?",
+            "SELECT answer, tag, "
+            "(julianday('now') - julianday(created_at)) * 86400 AS age_sec "
+            "FROM answer_cache WHERE cache_key = ?",
             (_normalize_cache_key(cache_key),),
         ).fetchone()
     if row:
+        if ANSWER_CACHE_TTL_SEC == 0 or row["age_sec"] is None or row["age_sec"] > ANSWER_CACHE_TTL_SEC:
+            with get_connection() as conn:
+                conn.execute("DELETE FROM answer_cache WHERE cache_key = ?", (_normalize_cache_key(cache_key),))
+            return None
         return row["answer"], row["tag"]
     return None
 
@@ -264,7 +271,14 @@ def set_cached_answer(cache_key: str, answer: str, tag: str) -> None:
     if not normalized_key:
          raise ValueError("正規化後のキャッシュキーが空になりました")
      
+    if ANSWER_CACHE_TTL_SEC == 0:
+        return
+
     with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM answer_cache WHERE julianday('now') - julianday(created_at) > ? / 86400.0",
+            (ANSWER_CACHE_TTL_SEC,),
+        )
         conn.execute(
             "INSERT INTO answer_cache (cache_key, answer, tag) VALUES (?, ?, ?) "
             "ON CONFLICT(cache_key) DO UPDATE SET answer = excluded.answer, tag = excluded.tag",
@@ -408,7 +422,8 @@ def generate_answer_with_tag(
     """
     effective_key = cache_key if cache_key is not None else full_prompt
 
-    if use_cache:
+    cache_enabled = use_cache and ANSWER_CACHE_TTL_SEC > 0
+    if cache_enabled:
         cached = get_cached_answer(effective_key)
         if cached:
             logger.info("完全一致キャッシュにヒットしたため、API呼び出しをスキップしました。")
@@ -464,7 +479,7 @@ def generate_answer_with_tag(
 
     answer, tag = _split_answer_and_tag(raw_text or "")
 
-    if use_cache and not tools_used:
+    if cache_enabled and not tools_used:
         set_cached_answer(effective_key, answer, tag)
     return answer, tag, False, tools_used
 

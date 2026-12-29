@@ -26,7 +26,12 @@ import time
 import urllib.error
 import urllib.request
 
-from config import CORE_API_HOST, CORE_API_PORT, CORE_LOG_FILE, CORE_TASK_NAME
+from config import (
+    CORE_API_BASE_URL,
+    CORE_API_STARTUP_TIMEOUT_SEC,
+    CORE_LOG_FILE,
+    CORE_TASK_NAME,
+)
 from logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -174,8 +179,8 @@ def run_scheduled_task() -> bool:
         print(f"❌ タスクの起動要求に失敗しました: {result.stderr.strip()}")
         return False
 
-    health_url = f"http://{CORE_API_HOST}:{CORE_API_PORT}/health"
-    deadline = time.monotonic() + 15
+    health_url = f"{CORE_API_BASE_URL}/health"
+    deadline = time.monotonic() + CORE_API_STARTUP_TIMEOUT_SEC
     while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(health_url, timeout=1) as response:
@@ -186,7 +191,10 @@ def run_scheduled_task() -> bool:
         except (urllib.error.URLError, TimeoutError):
             time.sleep(1)
 
-    print("❌ タスクは受理されましたが、15秒以内にCore APIへ接続できませんでした。")
+    print(
+        "❌ タスクは受理されましたが、"
+        f"{CORE_API_STARTUP_TIMEOUT_SEC:g}秒以内にCore APIへ接続できませんでした。"
+    )
     print(f"   Coreログ: {CORE_LOG_FILE}")
     print(f"   ランチャーログ: {CORE_LOG_FILE}.launcher.log")
     return False

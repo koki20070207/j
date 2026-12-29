@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS answer_cache (
     tag         TEXT NOT NULL DEFAULT '未分類',
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_answer_cache_created ON answer_cache(created_at);
 
 CREATE TABLE IF NOT EXISTS memos (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,6 +89,8 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     next_run_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_duplicate
+    ON scheduled_tasks(enabled, name, operation, interval_sec);
 
 CREATE TABLE IF NOT EXISTS confirmations (
     confirmation_id TEXT PRIMARY KEY,

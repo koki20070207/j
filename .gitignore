@@ -1,2 +1,11 @@
 .env
 *.env
+__pycache__/
+*.py[cod]
+*.log
+*.log.*
+jarvis.db
+jarvis.db-*
+chroma_db/
+pdf_images/
+.jarvis_core_api_token

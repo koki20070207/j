@@ -1,6 +1,11 @@
 """Jarvis Coreの単一起動ロックのテスト。"""
 
+import logging
+import socket
+import sys
+import threading
 import pytest
+from types import SimpleNamespace
 
 import jarvis_core
 
@@ -29,6 +34,54 @@ def test_wait_for_api_server_raises_original_error():
         jarvis_core._wait_for_api_server(jarvis_core.threading.Thread(), [original_error])
 
     assert error.value.__cause__ is original_error
+
+
+def test_api_server_uses_uvicorn_server_object_for_graceful_stop(monkeypatch):
+    class FakeServer:
+        def __init__(self, _config):
+            self.ran = False
+
+        def run(self):
+            self.ran = True
+
+    fake_uvicorn = SimpleNamespace(
+        Config=lambda *_args, **_kwargs: object(),
+        Server=FakeServer,
+    )
+    fake_api = SimpleNamespace(app=object())
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "core_api", fake_api)
+    servers = []
+    errors = []
+
+    jarvis_core._start_api_server(servers, errors)
+
+    assert servers and servers[0].ran
+    assert errors == []
+
+
+def test_real_api_server_starts_and_stops_cleanly(monkeypatch):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(jarvis_core, "CORE_API_HOST", "127.0.0.1")
+    monkeypatch.setattr(jarvis_core, "CORE_API_PORT", port)
+    monkeypatch.setattr(jarvis_core, "CORE_API_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(jarvis_core, "logger", logging.getLogger("test_core_api_lifecycle"))
+    servers = []
+    errors = []
+    thread = threading.Thread(target=jarvis_core._start_api_server, args=(servers, errors), daemon=True)
+    thread.start()
+
+    try:
+        jarvis_core._wait_for_api_server(thread, errors)
+    finally:
+        if servers:
+            servers[0].should_exit = True
+        thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert errors == []
 
 
 def test_shutdown_signal_sets_event():

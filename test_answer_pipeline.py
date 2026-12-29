@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 
 import app
+import config
+import db
 import llm_client
 
 
@@ -13,7 +15,7 @@ def test_time_question_bypasses_search_and_llm(monkeypatch):
     monkeypatch.setattr(app, "embed_query", fail_if_called)
     monkeypatch.setattr(app, "search_pdf_context", fail_if_called)
     monkeypatch.setattr(app, "search_memory_context", fail_if_called)
-    monkeypatch.setattr(app, "search_web_ddg", fail_if_called)
+    monkeypatch.setattr(app, "search_web_ddg_result", fail_if_called)
     monkeypatch.setattr(app, "generate_answer_with_tag", fail_if_called)
 
     result = app.generate_rag_response(
@@ -80,3 +82,34 @@ def test_whitespace_cache_key_is_rejected():
     except ValueError:
         return
     raise AssertionError("whitespace-only cache keys must be rejected")
+
+
+def test_cached_answers_expire_after_configured_ttl(tmp_path, monkeypatch):
+    database_path = str(tmp_path / "cache-expiry.db")
+    monkeypatch.setattr(config, "DB_PATH", database_path)
+    monkeypatch.setattr(db, "DB_PATH", database_path)
+    db.init_db()
+    monkeypatch.setattr(llm_client, "ANSWER_CACHE_TTL_SEC", 10)
+
+    llm_client.set_cached_answer("ttl-test", "answer", "未分類")
+    with db.get_connection() as connection:
+        connection.execute(
+            "UPDATE answer_cache SET created_at = datetime('now', '-1 minute') "
+            "WHERE cache_key = ?",
+            ("ttl-test",),
+        )
+
+    assert llm_client.get_cached_answer("ttl-test") is None
+
+
+def test_zero_cache_ttl_disables_cache_writes(tmp_path, monkeypatch):
+    database_path = str(tmp_path / "cache-disabled.db")
+    monkeypatch.setattr(config, "DB_PATH", database_path)
+    monkeypatch.setattr(db, "DB_PATH", database_path)
+    db.init_db()
+    monkeypatch.setattr(llm_client, "ANSWER_CACHE_TTL_SEC", 0)
+
+    llm_client.set_cached_answer("disabled-cache", "answer", "未分類")
+
+    with db.get_connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM answer_cache").fetchone()[0] == 0

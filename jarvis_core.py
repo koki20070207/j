@@ -222,6 +222,16 @@ def _wait_for_api_server(api_thread: threading.Thread, api_error: list[BaseExcep
     )
 
 
+def _ensure_api_thread_running(
+    api_thread: threading.Thread,
+    api_error: list[BaseException],
+) -> None:
+    if api_error:
+        raise RuntimeError("Core APIスレッドが異常終了しました。") from api_error[0]
+    if not api_thread.is_alive():
+        raise RuntimeError("Core APIスレッドが予期せず終了しました。")
+
+
 # ------------------------------------------------------------------
 # メインループ
 # ------------------------------------------------------------------
@@ -233,12 +243,12 @@ def run_forever() -> None:
 
     validate_environment()  # 必須環境変数をチェック
     _acquire_single_instance_lock()
-    _register_signal_handlers()
-    init_db()  # answer_cache / memos / chat_sessions用のSQLiteテーブルを用意（UI側と共有）
-
+    api_error: list[BaseException] = []
+    api_server = []
+    api_thread = None
     try:
-        api_error: list[BaseException] = []
-        api_server = []
+        _register_signal_handlers()
+        init_db()  # answer_cache / memos / chat_sessions用のSQLiteテーブルを用意（UI側と共有）
         api_thread = threading.Thread(
             target=_start_api_server,
             args=(api_server, api_error),
@@ -250,6 +260,7 @@ def run_forever() -> None:
         tick = 0
         resource_monitor = ProcessResourceMonitor(RESOURCE_LOG_INTERVAL_SEC)
         while not _shutdown_event.is_set():
+            _ensure_api_thread_running(api_thread, api_error)
             tick += 1
             resource_monitor.log_if_due(logger)
             due_tasks = list_due_tasks()
@@ -295,8 +306,9 @@ def run_forever() -> None:
         logger.info("Jarvis Core を終了します。")
         if "api_server" in locals() and api_server:
             api_server[0].should_exit = True
-            api_thread.join(timeout=10)
-            if api_thread.is_alive():
+            if api_thread is not None:
+                api_thread.join(timeout=10)
+            if api_thread is not None and api_thread.is_alive():
                 logger.error("Core APIが10秒以内に正常終了しませんでした。")
         _release_single_instance_lock()
 

@@ -19,6 +19,7 @@ PC操作・ファイル削除など取り返しのつかない操作を行うツ
 手動でハンドリングする等）を別途検討してから追加してください。
 """
 
+import json
 from datetime import datetime
 from typing import List, Optional
 from zoneinfo import ZoneInfo
@@ -27,6 +28,7 @@ import re
 from db import get_connection
 from guardrails import check_input_safety
 from logging_setup import get_logger
+from pc_api_client import request_core_api
 
 logger = get_logger(__name__)
 
@@ -308,6 +310,55 @@ def reset_memos() -> int:
 
 
 # ------------------------------------------------------------------
+# PC連携ツール（読み取り専用操作と明示的なアプリ起動のみ）
+# ------------------------------------------------------------------
+def get_pc_system_info() -> str:
+    """接続中のPCのOS・Pythonなど基本情報を取得する。
+
+    ユーザーがPC情報や実行環境について尋ねた場合に使う。
+    """
+    result = request_core_api("GET", "/pc/system")
+    return json.dumps(result.get("result", {}), ensure_ascii=False)
+
+
+def list_pc_files(root: Optional[str] = None) -> str:
+    """ユーザーが指定したフォルダーのファイル名を一覧する（読み取り専用）。
+
+    ユーザーがPC内のフォルダーやファイル一覧を明示的に尋ねた場合に使う。
+    rootはフォルダーのパス。省略した場合はユーザープロファイル直下を対象にする。
+    """
+    params = {"root": root} if root else None
+    result = request_core_api("GET", "/pc/files", params=params)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def search_pc_files(pattern: str, root: Optional[str] = None) -> str:
+    """ユーザーが指定したフォルダー配下からファイル名を検索する（読み取り専用）。
+
+    ユーザーがPC内のファイル検索を明示的に依頼した場合に使う。
+    patternはファイル名のglobパターン、rootは検索対象フォルダーのパス。
+    """
+    params = {"pattern": pattern}
+    if root:
+        params["root"] = root
+    result = request_core_api("GET", "/pc/search", params=params)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def launch_pc_app(app_name: str) -> str:
+    """メモ帳または電卓を起動する。
+
+    ユーザーがアプリを開くよう明示的に依頼した場合だけ使う。
+    app_nameはnotepadまたはcalculator。任意のアプリやコマンドは実行できない。
+    """
+    normalized_name = app_name.strip().lower()
+    if normalized_name not in {"notepad", "calculator"}:
+        return "起動できるアプリはメモ帳（notepad）と電卓（calculator）だけです。"
+    result = request_core_api("POST", f"/pc/apps/{normalized_name}")
+    return json.dumps(result, ensure_ascii=False)
+
+
+# ------------------------------------------------------------------
 # 利用可能なツール一覧
 # 新しいツール関数を追加したら、必ずここにも追加すること（追加を忘れると
 # 関数を定義しただけではモデルから呼び出せない）。
@@ -319,4 +370,8 @@ AVAILABLE_TOOLS: List = [
     search_memos,
     mark_memo_done,
     delete_memo,
+    get_pc_system_info,
+    list_pc_files,
+    search_pc_files,
+    launch_pc_app,
 ]

@@ -19,6 +19,7 @@ schtasksコマンドの構文は資料に基づいて作成していますが、
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -148,6 +149,25 @@ def status() -> None:
     else:
         print(f"タスク「{CORE_TASK_NAME}」は登録されていないようです。")
         print(result.stderr.strip())
+    _print_core_api_status()
+
+
+def _print_core_api_status() -> None:
+    """Check the read-only health endpoint without starting or changing Core."""
+    try:
+        with urllib.request.urlopen(f"{CORE_API_BASE_URL}/health", timeout=2) as response:
+            health = json.loads(response.read(4096).decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        print(f"Core API: 応答なし（Core停止中または起動失敗の可能性）: {error}")
+        return
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        print(f"Core API: 正常なhealth応答を読み取れません: {error}")
+        return
+
+    if not isinstance(health, dict) or health.get("status") != "ok":
+        print(f"Core API: 想定外のhealth応答: {health!r}")
+        return
+    print(f"Core API: 稼働中（uptime={health.get('uptime_sec')}秒）")
 
 
 def remove() -> bool:

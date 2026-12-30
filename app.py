@@ -18,8 +18,6 @@ import base64
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 
 import chromadb
 import streamlit as st
@@ -31,8 +29,7 @@ from config import (
     ANSWER_PROMPT_VERSION,
     CHROMA_DB_PATH,
     CHROMA_DISTANCE_METRIC,
-    CORE_API_BASE_URL,
-    CORE_API_TIMEOUT_SEC,
+    CORE_LOG_FILE,
     DEFAULT_THRESHOLD_LABEL,
     EMBEDDING_MODEL_NAME,
     PDF_CHILD_COLLECTION_NAME,
@@ -40,6 +37,8 @@ from config import (
     RESOURCE_LOG_INTERVAL_SEC,
     THRESHOLD_OPTIONS,
 )
+from core_manager import check_core_status, start_core_process
+from pc_api_client import CoreApiClientError, request_core_api
 from db import init_db
 from embeddings import embed_query
 from env_validation import validate_environment
@@ -134,23 +133,6 @@ def _save_current_thread() -> None:
 # ------------------------------------------------------------------
 # UI: サイドバー — チャットスレッド
 # ------------------------------------------------------------------
-def check_core_status() -> dict | None:
-    """Jarvis CoreのローカルAPIに生死確認を行う。
-
-    Coreが未起動なのは異常事態ではなく普通に起こりうる状態
-    （register_startup.pyでの登録前、単に落ちている等）なので、
-    接続失敗は例外を投げっぱなしにせずNoneを返して呼び出し側に委ねる。
-    タイムアウトを短く（config.CORE_API_TIMEOUT_SEC）していることで、
-    Core未起動時にUIの表示が遅くなるのを防いでいる。
-    """
-    url = f"{CORE_API_BASE_URL}/health"
-    try:
-        with urllib.request.urlopen(url, timeout=CORE_API_TIMEOUT_SEC) as res:
-            return json.loads(res.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return None
-
-
 def render_thread_sidebar() -> None:
     if st.button("➕ 新しいチャット", type="primary", use_container_width=True):
         st.session_state.current_session_id = _new_session_id()
@@ -498,30 +480,6 @@ def render_debug_panel(mem_context, mem_score, threshold, web_context, hit_pages
         st.write(pdf_context)
 
 
-def _typewriter_markdown(placeholder, text: str, target_duration: float = 1.2) -> None:
-    """回答テキストを少しずつ表示する疑似ストリーミング。
-
-    Geminiの応答自体は既に1回のAPI呼び出しで全文取得済み（本物のトークン
-    ストリーミングにすると「回答＋タグ」を1回のJSON呼び出しで済ませている
-    設計を崩し、API呼び出し回数が増えてコストが上がるため、見た目だけの
-    演出としてクライアント側で文字を少しずつ表示している）。
-    """
-    if not text:
-        placeholder.markdown(text)
-        return
-
-    steps = max(1, min(50, len(text) // 6))
-    chunk_size = max(1, -(-len(text) // steps))  # 切り上げ
-    delay = target_duration / steps
-
-    displayed = ""
-    for i in range(0, len(text), chunk_size):
-        displayed += text[i: i + chunk_size]
-        placeholder.markdown(displayed)
-        time.sleep(delay)
-    placeholder.markdown(text)
-
-
 # ------------------------------------------------------------------
 # 回答生成パイプライン
 # ------------------------------------------------------------------
@@ -651,8 +609,17 @@ def handle_chat_input(prompt, model, child_collection, parent_collection, chat_c
 
             status.update(label="完了", state="complete", expanded=False)
 
-        answer_placeholder = st.empty()
-        _typewriter_markdown(answer_placeholder, answer)
+        pc_tool_labels = {
+            "get_pc_system_info": "PC情報を確認",
+            "list_pc_files": "PC内のファイル一覧を取得",
+            "search_pc_files": "PC内のファイル名を検索",
+            "launch_pc_app": "許可済みアプリを起動",
+        }
+        used_pc_tools = [pc_tool_labels[name] for name in tools_used if name in pc_tool_labels]
+        if used_pc_tools:
+            st.info(f"🖥️ PC連携を使用しました: {'、'.join(used_pc_tools)}")
+
+        st.markdown(answer)
 
         generated_images = generate_highlighted_images(hit_pages)
         render_reference_images(generated_images)
@@ -684,9 +651,74 @@ def render_chat(model, child_collection, parent_collection, chat_collection, thr
             )
 
 
+def _render_pc_panel(core_status: dict | None) -> None:
+    st.subheader("PCと連携")
+    if core_status:
+        st.success("Jarvis Coreに接続しています。")
+    else:
+        st.warning("Coreが停止中です。サイドバーから起動するとPC連携を使えます。")
+
+    st.caption(
+        "ここではユーザーフォルダー内の一覧・検索、PC情報の確認、"
+        "許可済みアプリ（メモ帳・電卓）の起動ができます。"
+    )
+    st.caption("会話からファイル名を調べる場合、その名前は回答生成のためGeminiに送られます。")
+
+    def show_api_result(action, *args, **kwargs) -> None:
+        try:
+            result = action(*args, **kwargs)
+        except CoreApiClientError as error:
+            st.error(str(error))
+        except (OSError, ValueError) as error:
+            st.error(f"操作を完了できませんでした: {error}")
+        else:
+            st.session_state["pc_action_result"] = result
+
+    col_info, col_notepad, col_calculator = st.columns(3)
+    with col_info:
+        if st.button("PC情報を確認", use_container_width=True):
+            show_api_result(request_core_api, "GET", "/pc/system")
+    with col_notepad:
+        if st.button("メモ帳を開く", use_container_width=True):
+            show_api_result(request_core_api, "POST", "/pc/apps/notepad")
+    with col_calculator:
+        if st.button("電卓を開く", use_container_width=True):
+            show_api_result(request_core_api, "POST", "/pc/apps/calculator")
+
+    with st.expander("フォルダーの中を見る", expanded=False):
+        with st.form("pc_list_files_form"):
+            directory = st.text_input(
+                "フォルダーのパス",
+                placeholder="空欄ならユーザーフォルダー直下",
+                key="pc_list_directory",
+            )
+            list_submitted = st.form_submit_button("一覧を表示")
+        if list_submitted:
+            params = {"root": directory.strip()} if directory.strip() else None
+            show_api_result(request_core_api, "GET", "/pc/files", params=params)
+
+    with st.expander("ファイル名を検索", expanded=False):
+        with st.form("pc_search_files_form"):
+            pattern = st.text_input("ファイル名（例: *.pdf）", key="pc_search_pattern")
+            search_root = st.text_input(
+                "検索するフォルダー（空欄ならユーザーフォルダー）",
+                key="pc_search_root",
+            )
+            search_submitted = st.form_submit_button("検索")
+        if search_submitted:
+            params = {"pattern": pattern.strip()}
+            if search_root.strip():
+                params["root"] = search_root.strip()
+            show_api_result(request_core_api, "GET", "/pc/search", params=params)
+
+    result = st.session_state.get("pc_action_result")
+    if result is not None:
+        st.json(result)
+
+
 def main() -> None:
-    st.set_page_config(page_title="PDF AIチャット", layout="wide")
-    st.title("PDF AIチャット")
+    st.set_page_config(page_title="Jarvis", layout="wide")
+    st.title("Jarvis")
 
     model, child_collection, parent_collection, chat_collection = init_system()
     if _resource_monitor.log_if_due(logger):
@@ -710,6 +742,24 @@ def main() -> None:
             st.success(f"🟢 Jarvis Core 起動中（稼働 {uptime_min}分）", icon="✅")
         else:
             st.warning("🔴 Jarvis Core 停止中（自律タスク・PC操作等は利用できません）", icon="⚠️")
+            st.caption("Core起動後は、登録済みのスケジュールタスクも動作します。")
+            if st.button("Jarvis Coreを起動", key="start_jarvis_core", type="primary"):
+                try:
+                    process = start_core_process()
+                except (OSError, RuntimeError) as error:
+                    st.error(
+                        f"Coreを起動できませんでした: {error}\n\n"
+                        f"詳細ログ: {CORE_LOG_FILE}.launcher.log"
+                    )
+                else:
+                    if process is None:
+                        st.info("Jarvis Coreはすでに起動しています。")
+                    else:
+                        st.success(f"Coreの起動を要求しました（PID {process.pid}）。")
+                        st.caption("起動に時間がかかる場合は「状態を再確認」を押してください。")
+            if st.button("状態を再確認", key="refresh_jarvis_core"):
+                st.rerun()
+        st.caption("会話でPC内のファイルを検索すると、ファイル名は回答生成のためGeminiに送信されます。")
         render_thread_sidebar()
         st.divider()
         use_web_search, threshold, preview_pos, search_scope_hashes, search_sites = render_settings(model, child_collection, parent_collection)
@@ -719,11 +769,15 @@ def main() -> None:
         st.divider()
         render_memory_manager(chat_collection, model)
 
-    chat_container = render_pdf_preview(preview_pos)
-    render_chat(
-        model, child_collection, parent_collection, chat_collection, threshold,
-        use_web_search, search_scope_hashes, search_sites, chat_container,
-    )
+    chat_tab, pc_tab = st.tabs(["💬 会話", "🖥️ PC連携"])
+    with chat_tab:
+        chat_container = render_pdf_preview(preview_pos)
+        render_chat(
+            model, child_collection, parent_collection, chat_collection, threshold,
+            use_web_search, search_scope_hashes, search_sites, chat_container,
+        )
+    with pc_tab:
+        _render_pc_panel(core_status)
 
 
 if __name__ == "__main__":

@@ -19,54 +19,83 @@ class OperationDispatchError(ValueError):
     """操作名または操作引数が許可範囲外の場合に発生する。"""
 
 
-SUPPORTED_OPERATIONS = frozenset(
-    {"system_info", "list_files", "search_files", "launch_app", "open_url", "read_url", "notification", "move_file", "workflow"}
-)
+_OPERATION_KEYS = {
+    "system_info": (set(), set()),
+    "list_files": (set(), {"root"}),
+    "search_files": ({"pattern"}, {"pattern", "root"}),
+    "launch_app": ({"app_name"}, {"app_name"}),
+    "open_url": ({"url"}, {"url"}),
+    "read_url": ({"url"}, {"url"}),
+    "notification": ({"title", "message"}, {"title", "message"}),
+    "move_file": ({"source", "destination"}, {"source", "destination"}),
+    "workflow": ({"steps"}, {"steps"}),
+}
+
+_OPERATION_TYPES = {
+    "system_info": {},
+    "list_files": {"root": (str, type(None))},
+    "search_files": {"pattern": str, "root": (str, type(None))},
+    "launch_app": {"app_name": str},
+    "open_url": {"url": str},
+    "read_url": {"url": str},
+    "notification": {"title": str, "message": str},
+    "move_file": {"source": str, "destination": str},
+    "workflow": {"steps": list},
+}
+
+SUPPORTED_OPERATIONS = frozenset(_OPERATION_KEYS)
 
 
 def dispatch_operation(operation: str, request: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """操作名と引数を許可リストに照合して実行する。"""
-    if operation not in SUPPORTED_OPERATIONS:
-        raise OperationDispatchError(f"許可されていない操作です: {operation}")
-    payload = request or {}
+    payload = validate_operation_request(operation, request)
     try:
         if operation == "system_info":
-            _require_no_extra_keys(payload)
             return get_system_info()
         if operation == "list_files":
-            _require_keys(payload, {"root"})
             return {"entries": list_directory(payload.get("root"))}
         if operation == "search_files":
-            _require_keys(payload, {"pattern", "root"})
             return {"files": search_files(payload["pattern"], payload.get("root"))}
         if operation == "launch_app":
-            _require_keys(payload, {"app_name"})
             return launch_app(payload["app_name"])
         if operation == "open_url":
-            _require_keys(payload, {"url"})
             return open_url(payload["url"])
         if operation == "read_url":
-            _require_keys(payload, {"url"})
             return read_url(payload["url"])
         if operation == "notification":
-            _require_keys(payload, {"title", "message"})
             return show_notification(payload["title"], payload["message"])
         if operation == "move_file":
-            _require_keys(payload, {"source", "destination"})
             return move_file(payload["source"], payload["destination"])
         if operation == "workflow":
-            _require_keys(payload, {"steps"})
             from workflow import run_workflow
 
             return run_workflow(payload["steps"])
     except (KeyError, TypeError, PCOperationError) as error:
         raise OperationDispatchError(str(error)) from error
 
-def _require_keys(payload: Dict[str, Any], allowed: set[str]) -> None:
-    if set(payload) - allowed:
+
+def validate_operation_request(
+    operation: str,
+    request: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Validate an operation's complete argument shape without executing it."""
+    if not isinstance(operation, str) or operation not in SUPPORTED_OPERATIONS:
+        raise OperationDispatchError(f"許可されていない操作です: {operation}")
+    if request is None:
+        payload = {}
+    elif isinstance(request, dict):
+        payload = request
+    else:
+        raise OperationDispatchError("操作引数はオブジェクトで指定してください。")
+
+    required_keys, allowed_keys = _OPERATION_KEYS[operation]
+    missing_keys = required_keys - payload.keys()
+    extra_keys = payload.keys() - allowed_keys
+    if missing_keys:
+        raise OperationDispatchError("操作に必要な引数が不足しています。")
+    if extra_keys:
         raise OperationDispatchError("操作引数に許可されていない項目があります。")
-
-
-def _require_no_extra_keys(payload: Dict[str, Any]) -> None:
-    if payload:
-        raise OperationDispatchError("この操作は引数を受け取りません。")
+    for key, expected_type in _OPERATION_TYPES[operation].items():
+        if key in payload and not isinstance(payload[key], expected_type):
+            raise OperationDispatchError(f"操作引数「{key}」の型が正しくありません。")
+    return payload

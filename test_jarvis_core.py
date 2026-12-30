@@ -36,6 +36,43 @@ def test_wait_for_api_server_raises_original_error():
     assert error.value.__cause__ is original_error
 
 
+def test_core_detects_api_thread_failure():
+    original_error = OSError("port is already in use")
+
+    with pytest.raises(RuntimeError) as error:
+        jarvis_core._ensure_api_thread_running(
+            jarvis_core.threading.Thread(),
+            [original_error],
+        )
+
+    assert error.value.__cause__ is original_error
+
+
+def test_core_detects_api_thread_stopping_unexpectedly():
+    thread = jarvis_core.threading.Thread()
+
+    with pytest.raises(RuntimeError, match="予期せず終了"):
+        jarvis_core._ensure_api_thread_running(thread, [])
+
+
+def test_run_forever_releases_lock_if_database_initialization_fails(monkeypatch):
+    released = []
+    monkeypatch.setattr(jarvis_core, "validate_environment", lambda: None)
+    monkeypatch.setattr(jarvis_core, "_acquire_single_instance_lock", lambda: None)
+    monkeypatch.setattr(jarvis_core, "_register_signal_handlers", lambda: None)
+    monkeypatch.setattr(
+        jarvis_core,
+        "init_db",
+        lambda: (_ for _ in ()).throw(RuntimeError("database unavailable")),
+    )
+    monkeypatch.setattr(jarvis_core, "_release_single_instance_lock", lambda: released.append(True))
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        jarvis_core.run_forever()
+
+    assert released == [True]
+
+
 def test_api_server_uses_uvicorn_server_object_for_graceful_stop(monkeypatch):
     class FakeServer:
         def __init__(self, _config):

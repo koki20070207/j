@@ -390,9 +390,25 @@ def _execute_tool_calls(
                      result_text = fn(**(fc.args or {}))
             except Exception as e:
                 result_text = f"エラー: ツール実行に失敗しました（{e}）"
-                logger.warning("ツール実行エラー: %s(%s): %s", fc.name, fc.args, e)
+                if fc.name in {
+                    "get_pc_system_info",
+                    "list_pc_files",
+                    "search_pc_files",
+                    "launch_pc_app",
+                }:
+                    logger.warning("PC連携ツールの実行に失敗しました: %s", fc.name)
+                else:
+                    logger.warning("ツール実行エラー: %s(%s): %s", fc.name, fc.args, e)
 
-        logger.info("ツール呼び出し: %s(%s) → %s", fc.name, fc.args, result_text)
+        if fc.name in {
+            "get_pc_system_info",
+            "list_pc_files",
+            "search_pc_files",
+            "launch_pc_app",
+        }:
+            logger.info("PC連携ツールを実行しました（詳細はログに保存しません）: %s", fc.name)
+        else:
+            logger.info("ツール呼び出し: %s(%s) → %s", fc.name, fc.args, result_text)
         response_parts.append(
             types.Part.from_function_response(name=fc.name, response={"result": result_text})
         )
